@@ -27,7 +27,8 @@ Standard DDC tools assume `0 → 100` is monotonic, causing a sudden jump from b
 
 * **Tiny & Native**: Pure Rust + Win32 (`windows` crate) + Direct2D/DirectWrite — zero Electron, zero WebView2, zero runtime dependencies, ~500 KB single `.exe`, ~3–5 MB idle RAM.
 * **Win11 Fluent Acrylic UI**: Native rounded corners, Acrylic translucent backdrop, smooth capsule slider (click, drag, mouse wheel), and quick presets (`10%`, `40%`, `75%`, `100%`).
-* **Global Hotkeys & HUD Toast**: `Ctrl + Alt + ↑` (`+5%`) and `Ctrl + Alt + ↓` (`-5%`) with a non-activating bottom-center OSD bar.
+* **Global Hotkeys & HUD Toast**: Default `Ctrl + Win + ↑` / `Ctrl + Win + ↓` (`±5%`), supports press-and-hold continuous adjustment, customizable shortcuts (`自定义快捷键与步长...` UI or `config.json`), and a non-activating bottom-center OSD bar.
+* **I²C Bus Protection**: Asynchronous single-slot coalescing DDC worker with rate-limited write-only updates (`~85ms` I²C cooldown) prevents display I²C bus congestion and overshoot lag while holding keys or dragging sliders.
 * **Multi-Monitor Safe**: Per-monitor curve resolution — quirky monitors get offset/wraparound compensation while normal monitors stay standard.
 * **CLI Friendly**:
   ```powershell
@@ -47,6 +48,8 @@ Right-click the tray sun icon → **打开配置目录 (`config.json`)** to gene
 {
   "step_percent": 5,
   "hotkey_enabled": true,
+  "hotkey_up": "Ctrl+Win+Up",
+  "hotkey_down": "Ctrl+Win+Down",
   "rules": [
     {
       "id_match": "DISPLAY#RTK1600#",

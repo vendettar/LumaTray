@@ -1,6 +1,6 @@
 [package]
 name = "luma-tray"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Lightweight native Rust Windows DDC/CI brightness tray controller with automatic per-monitor firmware quirk correction."
 license = "MIT"

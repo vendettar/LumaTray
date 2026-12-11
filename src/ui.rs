@@ -1,7 +1,7 @@
 #[cfg(windows)]
 mod win_ui {
-    use crate::ddc::{list_monitors, set_brightness, step_all, MonitorSnapshot};
-    use crate::quirks::AppConfig;
+    use crate::ddc::{list_monitors, DdcWorker, MonitorSnapshot};
+    use crate::quirks::{hotkey_from_vk, parse_hotkey, AppConfig, ParsedHotkey};
     use std::cell::RefCell;
     use std::ffi::c_void;
     use std::time::{Duration, Instant};
@@ -41,8 +41,9 @@ mod win_ui {
     };
     use windows::Win32::UI::Controls::MARGINS;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, MOD_ALT, MOD_CONTROL,
-        MOD_NOREPEAT, VK_DOWN, VK_ESCAPE, VK_UP,
+        GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, HOT_KEY_MODIFIERS,
+        MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU,
+        VK_RWIN, VK_SHIFT,
     };
     use windows::Win32::UI::Shell::{
         ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
@@ -60,11 +61,12 @@ mod win_ui {
         SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WA_INACTIVE,
         WM_ACTIVATE, WM_APP, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_KEYDOWN,
         WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
-        WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_POPUP,
     };
 
     const WM_TRAYICON: u32 = WM_APP + 1;
-    const TIMER_APPLY_DDC: usize = 101;
+    const WM_DDC_SYNCED: u32 = WM_APP + 2;
     const TIMER_HIDE_HUD: usize = 102;
     const HOTKEY_UP: i32 = 1;
     const HOTKEY_DOWN: i32 = 2;
@@ -72,9 +74,11 @@ mod win_ui {
     const CMD_SHOW: usize = 1001;
     const CMD_UP: usize = 1002;
     const CMD_DOWN: usize = 1003;
-    const CMD_AUTOSTART: usize = 1004;
-    const CMD_OPEN_CFG: usize = 1005;
-    const CMD_EXIT: usize = 1006;
+    const CMD_HOTKEY_SETTINGS: usize = 1004;
+    const CMD_RELOAD_CFG: usize = 1005;
+    const CMD_AUTOSTART: usize = 1006;
+    const CMD_OPEN_CFG: usize = 1007;
+    const CMD_EXIT: usize = 1008;
 
     const FLYOUT_W: f32 = 356.0;
     const HEADER_H: f32 = 44.0;
@@ -83,18 +87,41 @@ mod win_ui {
     const FOOTER_H: f32 = 52.0;
     const PAD_X: f32 = 14.0;
 
+    const SETTINGS_W: f32 = 376.0;
+    const SETTINGS_H: f32 = 272.0;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum HotkeySlot {
+        Up,
+        Down,
+    }
+
+    struct HotkeySettingsState {
+        draft_up: String,
+        draft_down: String,
+        draft_enabled: bool,
+        draft_step: i32,
+        recording: Option<HotkeySlot>,
+        hover_btn: Option<usize>,
+        status_msg: String,
+        status_is_err: bool,
+    }
+
     const PRESETS: &[(u32, &str)] = &[(10, "10% 夜间"), (40, "40% 护眼"), (75, "75% 日常"), (100, "100% 最亮")];
 
     struct SharedState {
         cfg: AppConfig,
         monitors: Vec<MonitorSnapshot>,
+        worker: Option<DdcWorker>,
         flyout_hwnd: HWND,
         hud_hwnd: HWND,
+        settings_hwnd: HWND,
         host_hwnd: HWND,
         tray_icon: HICON,
         d2d_factory: ID2D1Factory,
         flyout_rt: Option<ID2D1HwndRenderTarget>,
         hud_rt: Option<ID2D1HwndRenderTarget>,
+        settings_rt: Option<ID2D1HwndRenderTarget>,
         fmt_title: IDWriteTextFormat,
         fmt_label: IDWriteTextFormat,
         fmt_pct: IDWriteTextFormat,
@@ -102,7 +129,11 @@ mod win_ui {
         fmt_badge: IDWriteTextFormat,
         dragging_card: Option<usize>,
         hover_preset: Option<usize>,
-        pending_apply: Option<(Option<usize>, u32)>,
+        last_sent_seq: u64,
+        last_hotkey_id: Option<i32>,
+        last_hotkey_at: Option<Instant>,
+        hotkey_reg_ok: (bool, bool),
+        settings_ui: HotkeySettingsState,
         hud_text: String,
         hud_sub: String,
         hud_pct: u32,
@@ -427,6 +458,69 @@ mod win_ui {
         }
     }
 
+    fn hotkey_mods(h: &ParsedHotkey) -> HOT_KEY_MODIFIERS {
+        let mut m = HOT_KEY_MODIFIERS(0);
+        if h.ctrl {
+            m |= MOD_CONTROL;
+        }
+        if h.alt {
+            m |= MOD_ALT;
+        }
+        if h.shift {
+            m |= MOD_SHIFT;
+        }
+        if h.win {
+            m |= MOD_WIN;
+        }
+        // Intentionally omit MOD_NOREPEAT so holding the hotkey adjusts smoothly.
+        m
+    }
+
+    fn unregister_hotkeys(host_hwnd: HWND) {
+        unsafe {
+            let _ = UnregisterHotKey(host_hwnd, HOTKEY_UP);
+            let _ = UnregisterHotKey(host_hwnd, HOTKEY_DOWN);
+        }
+    }
+
+    fn register_hotkeys(host_hwnd: HWND, cfg: &AppConfig) -> (bool, bool) {
+        unregister_hotkeys(host_hwnd);
+        if !cfg.hotkey_enabled {
+            return (true, true);
+        }
+        let up_ok = if let Ok(h) = parse_hotkey(&cfg.hotkey_up) {
+            unsafe { RegisterHotKey(host_hwnd, HOTKEY_UP, hotkey_mods(&h), h.vk).is_ok() }
+        } else {
+            false
+        };
+        let down_ok = if let Ok(h) = parse_hotkey(&cfg.hotkey_down) {
+            unsafe { RegisterHotKey(host_hwnd, HOTKEY_DOWN, hotkey_mods(&h), h.vk).is_ok() }
+        } else {
+            false
+        };
+        (up_ok, down_ok)
+    }
+
+    fn hotkey_display_labels(cfg: &AppConfig) -> (String, String, String) {
+        let up_disp = parse_hotkey(&cfg.hotkey_up)
+            .map(|p| p.display)
+            .unwrap_or_else(|_| cfg.hotkey_up.clone());
+        let down_disp = parse_hotkey(&cfg.hotkey_down)
+            .map(|p| p.display)
+            .unwrap_or_else(|_| cfg.hotkey_down.clone());
+        let summary = if !cfg.hotkey_enabled {
+            "热键已禁用 (点击设置)".to_string()
+        } else {
+            let up_prefix = up_disp.rsplit_once('+');
+            let down_prefix = down_disp.rsplit_once('+');
+            match (up_prefix, down_prefix) {
+                (Some((p1, k1)), Some((p2, k2))) if p1 == p2 => format!("{p1}+{k1}/{k2}"),
+                _ => format!("{up_disp} / {down_disp}"),
+            }
+        };
+        (up_disp, down_disp, summary)
+    }
+
     fn render_flyout(st: &mut SharedState) {
         let mut rc = RECT::default();
         unsafe {
@@ -475,12 +569,13 @@ mod win_ui {
                 },
                 &white,
             );
+            let (_, _, hk_summary) = hotkey_display_labels(&st.cfg);
             draw_text(
                 &rt,
-                "Ctrl + Alt + ↑ / ↓",
+                &hk_summary,
                 &st.fmt_small,
                 D2D_RECT_F {
-                    left: 190.0,
+                    left: 160.0,
                     top: 10.0,
                     right: FLYOUT_W - PAD_X,
                     bottom: 36.0,
@@ -735,6 +830,397 @@ mod win_ui {
         }
     }
 
+    fn settings_slot_rect(slot: HotkeySlot) -> (f32, f32, f32, f32) {
+        let y = if slot == HotkeySlot::Up { 56.0 } else { 104.0 };
+        (134.0, y, SETTINGS_W - 18.0, y + 36.0)
+    }
+
+    fn settings_toggle_rect() -> (f32, f32, f32, f32) {
+        (18.0, 154.0, 184.0, 184.0)
+    }
+
+    fn settings_step_minus_rect() -> (f32, f32, f32, f32) {
+        (258.0, 154.0, 286.0, 184.0)
+    }
+
+    fn settings_step_plus_rect() -> (f32, f32, f32, f32) {
+        (330.0, 154.0, 358.0, 184.0)
+    }
+
+    fn settings_close_rect() -> (f32, f32, f32, f32) {
+        (SETTINGS_W - 40.0, 10.0, SETTINGS_W - 12.0, 36.0)
+    }
+
+    fn settings_footer_btn_rect(idx: usize) -> (f32, f32, f32, f32) {
+        match idx {
+            0 => (18.0, 222.0, 114.0, 254.0),   // 恢复默认
+            1 => (184.0, 222.0, 254.0, 254.0), // 取消
+            _ => (264.0, 222.0, 358.0, 254.0), // 保存应用
+        }
+    }
+
+    fn in_rect(x: f32, y: f32, r: (f32, f32, f32, f32)) -> bool {
+        x >= r.0 && x <= r.2 && y >= r.1 && y <= r.3
+    }
+
+    fn render_settings(st: &mut SharedState) {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(st.settings_hwnd, &mut rc);
+        }
+        let px_w = (rc.right - rc.left).max(1) as u32;
+        let px_h = (rc.bottom - rc.top).max(1) as u32;
+        let Some(rt) = ensure_rt(&st.d2d_factory, st.settings_hwnd, &mut st.settings_rt) else {
+            return;
+        };
+
+        unsafe {
+            let _ = rt.Resize(&D2D_SIZE_U {
+                width: px_w,
+                height: px_h,
+            });
+            rt.SetDpi(96.0 * st.dpi_scale, 96.0 * st.dpi_scale);
+            rt.BeginDraw();
+            rt.Clear(Some(&c(0.10, 0.11, 0.14, 0.86)));
+
+            let white = rt.CreateSolidColorBrush(&c(0.97, 0.98, 1.0, 1.0), None).unwrap();
+            let muted = rt.CreateSolidColorBrush(&c(0.68, 0.72, 0.78, 1.0), None).unwrap();
+            let gold = rt.CreateSolidColorBrush(&c(0.98, 0.75, 0.18, 1.0), None).unwrap();
+            let err_brush = rt.CreateSolidColorBrush(&c(0.98, 0.44, 0.44, 1.0), None).unwrap();
+            let box_bg = rt.CreateSolidColorBrush(&c(1.0, 1.0, 1.0, 0.07), None).unwrap();
+            let box_border = rt.CreateSolidColorBrush(&c(1.0, 1.0, 1.0, 0.14), None).unwrap();
+            let rec_bg = rt.CreateSolidColorBrush(&c(0.98, 0.75, 0.18, 0.16), None).unwrap();
+            let pill_bg = rt.CreateSolidColorBrush(&c(1.0, 1.0, 1.0, 0.08), None).unwrap();
+            let pill_hover = rt.CreateSolidColorBrush(&c(0.98, 0.75, 0.18, 0.24), None).unwrap();
+            let primary_bg = rt.CreateSolidColorBrush(&c(0.96, 0.65, 0.08, 0.88), None).unwrap();
+            let primary_fg = rt.CreateSolidColorBrush(&c(0.08, 0.09, 0.11, 1.0), None).unwrap();
+
+            draw_sun_glyph(&rt, &gold, 28.0, 24.0, 8.5);
+            draw_text(
+                &rt,
+                "快捷键与步长设置",
+                &st.fmt_title,
+                D2D_RECT_F {
+                    left: 44.0,
+                    top: 11.0,
+                    right: SETTINGS_W - 44.0,
+                    bottom: 37.0,
+                },
+                &white,
+            );
+            let cr = settings_close_rect();
+            draw_text(
+                &rt,
+                "×",
+                &st.fmt_title,
+                D2D_RECT_F { left: cr.0, top: cr.1, right: cr.2, bottom: cr.3 },
+                &muted,
+            );
+
+            for (slot, label, raw_spec) in [
+                (HotkeySlot::Up, "增加亮度 (+)", &st.settings_ui.draft_up),
+                (HotkeySlot::Down, "降低亮度 (-)", &st.settings_ui.draft_down),
+            ] {
+                let (l, t, r, b) = settings_slot_rect(slot);
+                draw_text(
+                    &rt,
+                    label,
+                    &st.fmt_label,
+                    D2D_RECT_F { left: 18.0, top: t, right: l - 10.0, bottom: b },
+                    &white,
+                );
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: l, top: t, right: r, bottom: b },
+                    radiusX: 8.0,
+                    radiusY: 8.0,
+                };
+                let is_rec = st.settings_ui.recording == Some(slot);
+                rt.FillRoundedRectangle(&rr, if is_rec { &rec_bg } else { &box_bg });
+                rt.DrawRoundedRectangle(
+                    &rr,
+                    if is_rec { &gold } else { &box_border },
+                    if is_rec { 1.4 } else { 1.0 },
+                    None,
+                );
+                let shown = if is_rec {
+                    "请按下新组合键 (Esc 取消)".to_string()
+                } else {
+                    parse_hotkey(raw_spec)
+                        .map(|p| p.display)
+                        .unwrap_or_else(|_| raw_spec.clone())
+                };
+                draw_text(
+                    &rt,
+                    &shown,
+                    &st.fmt_badge,
+                    D2D_RECT_F { left: l + 8.0, top: t, right: r - 8.0, bottom: b },
+                    if is_rec { &gold } else { &white },
+                );
+            }
+
+            // Enable toggle & step size
+            let tr = settings_toggle_rect();
+            let toggle_rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F { left: tr.0, top: tr.1, right: tr.2, bottom: tr.3 },
+                radiusX: 7.0,
+                radiusY: 7.0,
+            };
+            rt.FillRoundedRectangle(
+                &toggle_rr,
+                if st.settings_ui.draft_enabled { &rec_bg } else { &pill_bg },
+            );
+            let toggle_txt = if st.settings_ui.draft_enabled {
+                "全局快捷键：已启用"
+            } else {
+                "全局快捷键：已禁用"
+            };
+            draw_text(
+                &rt,
+                toggle_txt,
+                &st.fmt_badge,
+                toggle_rr.rect,
+                if st.settings_ui.draft_enabled { &gold } else { &muted },
+            );
+
+            draw_text(
+                &rt,
+                "步长",
+                &st.fmt_small,
+                D2D_RECT_F { left: 204.0, top: 154.0, right: 252.0, bottom: 184.0 },
+                &muted,
+            );
+            for (btn_idx, rect_tup, txt) in [
+                (10usize, settings_step_minus_rect(), "-"),
+                (11usize, settings_step_plus_rect(), "+"),
+            ] {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: rect_tup.0, top: rect_tup.1, right: rect_tup.2, bottom: rect_tup.3 },
+                    radiusX: 7.0,
+                    radiusY: 7.0,
+                };
+                rt.FillRoundedRectangle(
+                    &rr,
+                    if st.settings_ui.hover_btn == Some(btn_idx) { &pill_hover } else { &pill_bg },
+                );
+                draw_text(&rt, txt, &st.fmt_badge, rr.rect, &white);
+            }
+            let step_txt = format!("{}%", st.settings_ui.draft_step);
+            draw_text(
+                &rt,
+                &step_txt,
+                &st.fmt_badge,
+                D2D_RECT_F { left: 288.0, top: 154.0, right: 328.0, bottom: 184.0 },
+                &white,
+            );
+
+            // Status / error hint
+            draw_text(
+                &rt,
+                &st.settings_ui.status_msg,
+                &st.fmt_badge,
+                D2D_RECT_F { left: 16.0, top: 191.0, right: SETTINGS_W - 16.0, bottom: 215.0 },
+                if st.settings_ui.status_is_err { &err_brush } else { &muted },
+            );
+
+            // Footer buttons
+            for (idx, title) in [(0usize, "恢复默认"), (1usize, "取消"), (2usize, "保存并应用")] {
+                let b = settings_footer_btn_rect(idx);
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: b.0, top: b.1, right: b.2, bottom: b.3 },
+                    radiusX: 8.0,
+                    radiusY: 8.0,
+                };
+                let hovered = st.settings_ui.hover_btn == Some(idx);
+                if idx == 2 {
+                    rt.FillRoundedRectangle(&rr, &primary_bg);
+                    draw_text(&rt, title, &st.fmt_badge, rr.rect, &primary_fg);
+                } else {
+                    rt.FillRoundedRectangle(&rr, if hovered { &pill_hover } else { &pill_bg });
+                    draw_text(&rt, title, &st.fmt_badge, rr.rect, &white);
+                }
+            }
+
+            let _ = rt.EndDraw(None, None);
+            let _ = ValidateRect(st.settings_hwnd, None);
+        }
+    }
+
+    fn open_hotkey_settings() {
+        let info = APP.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let Some(st) = borrow.as_mut() else { return None };
+            // Pause active global hotkeys so recording any combo won't trigger or conflict with self.
+            unregister_hotkeys(st.host_hwnd);
+            st.settings_ui = HotkeySettingsState {
+                draft_up: st.cfg.hotkey_up.clone(),
+                draft_down: st.cfg.hotkey_down.clone(),
+                draft_enabled: st.cfg.hotkey_enabled,
+                draft_step: st.cfg.step_percent,
+                recording: None,
+                hover_btn: None,
+                status_msg: "点击上方方框直接按键录制，也可编辑 config.json".to_string(),
+                status_is_err: false,
+            };
+
+            let scale = unsafe {
+                let d = GetDpiForWindow(st.settings_hwnd);
+                if d == 0 { 1.0 } else { d as f32 / 96.0 }
+            };
+            st.dpi_scale = scale;
+            let px_w = (SETTINGS_W * scale).round() as i32;
+            let px_h = (SETTINGS_H * scale).round() as i32;
+            Some((st.flyout_hwnd, st.settings_hwnd, px_w, px_h))
+        });
+
+        let Some((flyout_hwnd, settings_hwnd, px_w, px_h)) = info else { return };
+        let mut wa = RECT::default();
+        unsafe {
+            let _ = ShowWindow(flyout_hwnd, SW_HIDE);
+            let _ = SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some(&mut wa as *mut RECT as *mut c_void),
+                Default::default(),
+            );
+            let x = wa.left + (wa.right - wa.left - px_w) / 2;
+            let y = wa.top + (wa.bottom - wa.top - px_h) / 2;
+            let _ = SetWindowPos(
+                settings_hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                px_w,
+                px_h,
+                SWP_SHOWWINDOW,
+            );
+            let _ = SetForegroundWindow(settings_hwnd);
+        }
+        APP.with(|cell| {
+            if let Some(st) = cell.borrow_mut().as_mut() {
+                render_settings(st);
+            }
+        });
+    }
+
+    fn close_hotkey_settings(restore_existing: bool) {
+        let hwnd_opt = APP.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let Some(st) = borrow.as_mut() else { return None };
+            st.settings_ui.recording = None;
+            if restore_existing {
+                st.hotkey_reg_ok = register_hotkeys(st.host_hwnd, &st.cfg);
+            }
+            Some(st.settings_hwnd)
+        });
+        if let Some(hwnd) = hwnd_opt {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
+
+    fn save_hotkey_settings() {
+        let mut hud_ok: Option<(String, HWND, Option<HWND>)> = None;
+        APP.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let Some(st) = borrow.as_mut() else { return };
+
+            let Ok(up) = parse_hotkey(&st.settings_ui.draft_up) else {
+                st.settings_ui.status_msg = "增加亮度快捷键格式无效".to_string();
+                st.settings_ui.status_is_err = true;
+                render_settings(st);
+                return;
+            };
+            let Ok(down) = parse_hotkey(&st.settings_ui.draft_down) else {
+                st.settings_ui.status_msg = "降低亮度快捷键格式无效".to_string();
+                st.settings_ui.status_is_err = true;
+                render_settings(st);
+                return;
+            };
+            if up.canonical == down.canonical {
+                st.settings_ui.status_msg = "增加与降低快捷键不能相同".to_string();
+                st.settings_ui.status_is_err = true;
+                render_settings(st);
+                return;
+            }
+
+            let mut candidate = st.cfg.clone();
+            candidate.hotkey_up = up.canonical;
+            candidate.hotkey_down = down.canonical;
+            candidate.hotkey_enabled = st.settings_ui.draft_enabled;
+            candidate.step_percent = st.settings_ui.draft_step.clamp(1, 25);
+
+            let (up_ok, down_ok) = register_hotkeys(st.host_hwnd, &candidate);
+            if candidate.hotkey_enabled && (!up_ok || !down_ok) {
+                st.hotkey_reg_ok = register_hotkeys(st.host_hwnd, &st.cfg);
+                let which = match (up_ok, down_ok) {
+                    (false, false) => "两组快捷键均被系统或其他软件占用",
+                    (false, true) => "增加亮度快捷键已被占用，请更换组合",
+                    _ => "降低亮度快捷键已被占用，请更换组合",
+                };
+                st.settings_ui.status_msg = which.to_string();
+                st.settings_ui.status_is_err = true;
+                render_settings(st);
+                return;
+            }
+
+            st.cfg = candidate;
+            st.hotkey_reg_ok = (up_ok, down_ok);
+            if let Some(w) = st.worker.as_ref() {
+                w.update_config(st.cfg.clone());
+            }
+            if let Err(e) = st.cfg.save() {
+                st.settings_ui.status_msg = e;
+                st.settings_ui.status_is_err = true;
+                render_settings(st);
+                return;
+            }
+            let (_, _, summary) = hotkey_display_labels(&st.cfg);
+            let flyout_vis = unsafe { IsWindowVisible(st.flyout_hwnd).as_bool() };
+            hud_ok = Some((summary, st.settings_hwnd, if flyout_vis { Some(st.flyout_hwnd) } else { None }));
+        });
+        if let Some((summary, settings_hwnd, flyout_vis)) = hud_ok {
+            unsafe {
+                let _ = ShowWindow(settings_hwnd, SW_HIDE);
+            }
+            if flyout_vis.is_some() {
+                APP.with(|cell| {
+                    if let Some(st) = cell.borrow_mut().as_mut() {
+                        render_flyout(st);
+                    }
+                });
+            }
+            show_hud("快捷键已更新", &summary, 100);
+        }
+    }
+
+    fn reload_config() {
+        let mut msg_hud: Option<(String, String)> = None;
+        APP.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let Some(st) = borrow.as_mut() else { return };
+            st.cfg = AppConfig::load();
+            st.hotkey_reg_ok = register_hotkeys(st.host_hwnd, &st.cfg);
+            if let Some(w) = st.worker.as_ref() {
+                w.update_config(st.cfg.clone());
+                st.last_sent_seq = w.request_refresh();
+            }
+            let (_, _, summary) = hotkey_display_labels(&st.cfg);
+            let sub = if st.cfg.hotkey_enabled && (!st.hotkey_reg_ok.0 || !st.hotkey_reg_ok.1) {
+                format!("{summary} (部分被占用)")
+            } else {
+                summary
+            };
+            msg_hud = Some(("配置已重载".to_string(), sub));
+            if unsafe { IsWindowVisible(st.flyout_hwnd).as_bool() } {
+                render_flyout(st);
+            }
+        });
+        if let Some((t, s)) = msg_hud {
+            show_hud(&t, &s, 100);
+        }
+    }
+
     fn update_tray_tooltip(st: &SharedState) {
         let tip = if st.monitors.is_empty() {
             "LumaTray - 未检测到 DDC/CI 显示器".to_string()
@@ -767,11 +1253,13 @@ mod win_ui {
         APP.with(|cell| {
             let mut borrow = cell.borrow_mut();
             let Some(st) = borrow.as_mut() else { return };
-            st.monitors = list_monitors(&st.cfg);
             st.hover_preset = None;
             st.dragging_card = None;
             st.last_deactivated_at = None;
             st.suppress_next_open = false;
+            if let Some(w) = st.worker.as_ref() {
+                st.last_sent_seq = w.request_refresh();
+            }
             update_tray_tooltip(st);
 
             let dip_h = flyout_height(st.monitors.len());
@@ -914,9 +1402,18 @@ mod win_ui {
         APP.with(|cell| {
             let mut borrow = cell.borrow_mut();
             let Some(st) = borrow.as_mut() else { return };
-            let updated = step_all(&st.cfg, delta);
-            st.monitors = updated;
+            for m in &mut st.monitors {
+                let next_pct = (m.logical_pct as i32 + delta).clamp(0, 100) as u32;
+                m.logical_pct = next_pct;
+                m.raw_val = m.curve.logical_to_raw(next_pct, m.reported_max);
+            }
+            if let Some(w) = st.worker.as_ref() {
+                st.last_sent_seq = w.request_delta(delta);
+            }
             update_tray_tooltip(st);
+            if unsafe { IsWindowVisible(st.flyout_hwnd).as_bool() } {
+                render_flyout(st);
+            }
             if let Some(m) = st.monitors.first() {
                 hud_payload = Some((
                     format!("{}  {}%", m.display_name, m.logical_pct),
@@ -999,19 +1496,49 @@ mod win_ui {
         }
     }
 
+    fn to_wide(s: &str) -> Vec<u16> {
+        let mut w: Vec<u16> = s.encode_utf16().collect();
+        w.push(0);
+        w
+    }
+
     fn show_tray_menu(hwnd: HWND) {
+        let (step, up_disp, down_disp, enabled) = APP.with(|cell| {
+            let borrow = cell.borrow();
+            if let Some(st) = borrow.as_ref() {
+                let (u, d, _) = hotkey_display_labels(&st.cfg);
+                (st.cfg.step_percent, u, d, st.cfg.hotkey_enabled)
+            } else {
+                (5, "Ctrl+Win+↑".to_string(), "Ctrl+Win+↓".to_string(), true)
+            }
+        });
+        let up_label = if enabled {
+            format!("增加亮度 +{step}%  ({up_disp})")
+        } else {
+            format!("增加亮度 +{step}%")
+        };
+        let down_label = if enabled {
+            format!("降低亮度 -{step}%  ({down_disp})")
+        } else {
+            format!("降低亮度 -{step}%")
+        };
+        let up_w = to_wide(&up_label);
+        let down_w = to_wide(&down_label);
+
         unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
             let _ = AppendMenuW(menu, MF_STRING, CMD_SHOW, w!("显示亮度滑块"));
-            let _ = AppendMenuW(menu, MF_STRING, CMD_UP, w!("增加亮度 +5%  (Ctrl+Alt+↑)"));
-            let _ = AppendMenuW(menu, MF_STRING, CMD_DOWN, w!("降低亮度 -5%  (Ctrl+Alt+↓)"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_UP, PCWSTR(up_w.as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_DOWN, PCWSTR(down_w.as_ptr()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_STRING, CMD_HOTKEY_SETTINGS, w!("自定义快捷键与步长..."));
             let auto_flag = if is_autostart_enabled() {
                 MF_STRING | MF_CHECKED
             } else {
                 MF_STRING | MF_UNCHECKED
             };
             let _ = AppendMenuW(menu, auto_flag, CMD_AUTOSTART, w!("开机自启动"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_RELOAD_CFG, w!("重载配置 (config.json)"));
             let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_CFG, w!("打开配置目录 (config.json)"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, w!("退出 LumaTray"));
@@ -1056,6 +1583,8 @@ mod win_ui {
                     CMD_SHOW => show_flyout(),
                     CMD_UP => step_brightness(APP.with(|c| c.borrow().as_ref().map(|s| s.cfg.step_percent).unwrap_or(5))),
                     CMD_DOWN => step_brightness(-APP.with(|c| c.borrow().as_ref().map(|s| s.cfg.step_percent).unwrap_or(5))),
+                    CMD_HOTKEY_SETTINGS => open_hotkey_settings(),
+                    CMD_RELOAD_CFG => reload_config(),
                     CMD_AUTOSTART => toggle_autostart(),
                     CMD_OPEN_CFG => open_config_dir(),
                     CMD_EXIT => {
@@ -1066,11 +1595,57 @@ mod win_ui {
                 return LRESULT(0);
             }
             WM_HOTKEY => {
-                let step = APP.with(|c| c.borrow().as_ref().map(|s| s.cfg.step_percent).unwrap_or(5));
-                if wparam.0 as i32 == HOTKEY_UP {
-                    step_brightness(step);
-                } else if wparam.0 as i32 == HOTKEY_DOWN {
-                    step_brightness(-step);
+                let id = wparam.0 as i32;
+                if id == HOTKEY_UP || id == HOTKEY_DOWN {
+                    let now = Instant::now();
+                    let delta_opt = APP.with(|cell| {
+                        let mut borrow = cell.borrow_mut();
+                        let Some(st) = borrow.as_mut() else { return None };
+                        let same_dir = st.last_hotkey_id == Some(id);
+                        let since_last = st.last_hotkey_at.map(|t| now.duration_since(t));
+                        let is_repeat =
+                            same_dir && since_last.is_some_and(|d| d < Duration::from_millis(260));
+                        // Throttle OS key auto-repeat (~90ms) to align with the I2C worker cooldown.
+                        if is_repeat && since_last.is_some_and(|d| d < Duration::from_millis(90)) {
+                            return None;
+                        }
+                        st.last_hotkey_id = Some(id);
+                        st.last_hotkey_at = Some(now);
+                        let step = st.cfg.step_percent;
+                        Some(if id == HOTKEY_UP { step } else { -step })
+                    });
+                    if let Some(delta) = delta_opt {
+                        step_brightness(delta);
+                    }
+                    return LRESULT(0);
+                }
+            }
+            WM_DDC_SYNCED => {
+                let mut hud_refresh: Option<(String, String, u32)> = None;
+                APP.with(|cell| {
+                    let mut borrow = cell.borrow_mut();
+                    let Some(st) = borrow.as_mut() else { return };
+                    let synced = st.worker.as_ref().and_then(|w| w.take_latest());
+                    let Some((done_seq, mons)) = synced else { return };
+                    if done_seq == st.last_sent_seq {
+                        st.monitors = mons;
+                        update_tray_tooltip(st);
+                        if IsWindowVisible(st.flyout_hwnd).as_bool() {
+                            render_flyout(st);
+                        }
+                        if IsWindowVisible(st.hud_hwnd).as_bool() {
+                            if let Some(m) = st.monitors.first() {
+                                hud_refresh = Some((
+                                    format!("{}  {}%", m.display_name, m.logical_pct),
+                                    format!("VCP {}", m.raw_val),
+                                    m.logical_pct,
+                                ));
+                            }
+                        }
+                    }
+                });
+                if let Some((t, s, p)) = hud_refresh {
+                    show_hud(&t, &s, p);
                 }
                 return LRESULT(0);
             }
@@ -1078,8 +1653,9 @@ mod win_ui {
                 APP.with(|cell| {
                     let mut borrow = cell.borrow_mut();
                     if let Some(st) = borrow.as_mut() {
-                        st.monitors = list_monitors(&st.cfg);
-                        update_tray_tooltip(st);
+                        if let Some(w) = st.worker.as_ref() {
+                            st.last_sent_seq = w.request_refresh();
+                        }
                     }
                 });
                 return LRESULT(0);
@@ -1094,31 +1670,11 @@ mod win_ui {
                     });
                     return LRESULT(0);
                 }
-                if wparam.0 == TIMER_APPLY_DDC {
-                    let _ = KillTimer(hwnd, TIMER_APPLY_DDC);
-                    APP.with(|cell| {
-                        let mut borrow = cell.borrow_mut();
-                        if let Some(st) = borrow.as_mut() {
-                            if let Some((idx_opt, pct)) = st.pending_apply.take() {
-                                let updated = set_brightness(&st.cfg, idx_opt, pct);
-                                for u in updated {
-                                    if let Some(slot) = st.monitors.iter_mut().find(|m| m.index == u.index) {
-                                        *slot = u;
-                                    }
-                                }
-                                update_tray_tooltip(st);
-                                render_flyout(st);
-                            }
-                        }
-                    });
-                    return LRESULT(0);
-                }
             }
             WM_DESTROY => {
-                let _ = UnregisterHotKey(hwnd, HOTKEY_UP);
-                let _ = UnregisterHotKey(hwnd, HOTKEY_DOWN);
+                unregister_hotkeys(hwnd);
                 APP.with(|cell| {
-                    if let Some(st) = cell.borrow().as_ref() {
+                    if let Some(mut st) = cell.borrow_mut().take() {
                         let nid = NOTIFYICONDATAW {
                             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
                             hWnd: hwnd,
@@ -1129,6 +1685,7 @@ mod win_ui {
                         if !st.tray_icon.is_invalid() {
                             let _ = DestroyIcon(st.tray_icon);
                         }
+                        drop(st.worker.take());
                     }
                 });
                 PostQuitMessage(0);
@@ -1184,10 +1741,16 @@ mod win_ui {
                 return LRESULT(0);
             }
             WM_LBUTTONDOWN => {
+                let mut open_settings = false;
                 APP.with(|cell| {
                     let mut borrow = cell.borrow_mut();
                     let Some(st) = borrow.as_mut() else { return };
                     let (x, y) = lparam_dip(lparam, st.dpi_scale);
+
+                    if x >= 160.0 && x <= FLYOUT_W - PAD_X && y >= 6.0 && y <= 38.0 {
+                        open_settings = true;
+                        return;
+                    }
 
                     // Check monitor sliders
                     for i in 0..st.monitors.len() {
@@ -1199,9 +1762,10 @@ mod win_ui {
                                 m.logical_pct = pct;
                                 m.raw_val = m.curve.logical_to_raw(pct, m.reported_max);
                             }
-                            st.pending_apply = Some((Some(i), pct));
+                            if let Some(w) = st.worker.as_ref() {
+                                st.last_sent_seq = w.request_set(Some(i), pct);
+                            }
                             let _ = SetCapture(hwnd);
-                            let _ = SetTimer(st.host_hwnd, TIMER_APPLY_DDC, 18, None);
                             render_flyout(st);
                             return;
                         }
@@ -1215,13 +1779,17 @@ mod win_ui {
                                 m.logical_pct = *preset_pct;
                                 m.raw_val = m.curve.logical_to_raw(*preset_pct, m.reported_max);
                             }
-                            st.pending_apply = Some((None, *preset_pct));
-                            let _ = SetTimer(st.host_hwnd, TIMER_APPLY_DDC, 5, None);
+                            if let Some(w) = st.worker.as_ref() {
+                                st.last_sent_seq = w.request_set(None, *preset_pct);
+                            }
                             render_flyout(st);
                             return;
                         }
                     }
                 });
+                if open_settings {
+                    open_hotkey_settings();
+                }
                 return LRESULT(0);
             }
             WM_MOUSEMOVE => {
@@ -1237,8 +1805,9 @@ mod win_ui {
                             if m.logical_pct != pct {
                                 m.logical_pct = pct;
                                 m.raw_val = m.curve.logical_to_raw(pct, m.reported_max);
-                                st.pending_apply = Some((Some(i), pct));
-                                let _ = SetTimer(st.host_hwnd, TIMER_APPLY_DDC, 20, None);
+                                if let Some(w) = st.worker.as_ref() {
+                                    st.last_sent_seq = w.request_set(Some(i), pct);
+                                }
                                 render_flyout(st);
                             }
                         }
@@ -1266,7 +1835,9 @@ mod win_ui {
                     let mut borrow = cell.borrow_mut();
                     if let Some(st) = borrow.as_mut() {
                         if st.dragging_card.take().is_some() {
-                            let _ = SetTimer(st.host_hwnd, TIMER_APPLY_DDC, 1, None);
+                            if let Some((idx, pct)) = st.monitors.first().map(|m| (m.index, m.logical_pct)) {
+                                let _ = (idx, pct);
+                            }
                             render_flyout(st);
                         }
                     }
@@ -1275,16 +1846,18 @@ mod win_ui {
             }
             WM_MOUSEWHEEL => {
                 let delta_raw = ((wparam.0 >> 16) & 0xFFFF) as i16;
-                let step = if delta_raw > 0 { 5i32 } else { -5i32 };
                 APP.with(|cell| {
                     let mut borrow = cell.borrow_mut();
                     let Some(st) = borrow.as_mut() else { return };
+                    let step = if delta_raw > 0 { st.cfg.step_percent } else { -st.cfg.step_percent };
                     if let Some(m) = st.monitors.first_mut() {
                         let next = (m.logical_pct as i32 + step).clamp(0, 100) as u32;
                         m.logical_pct = next;
                         m.raw_val = m.curve.logical_to_raw(next, m.reported_max);
-                        st.pending_apply = Some((Some(m.index), next));
-                        let _ = SetTimer(st.host_hwnd, TIMER_APPLY_DDC, 15, None);
+                        let m_idx = m.index;
+                        if let Some(w) = st.worker.as_ref() {
+                            st.last_sent_seq = w.request_set(Some(m_idx), next);
+                        }
                         render_flyout(st);
                     }
                 });
@@ -1312,6 +1885,176 @@ mod win_ui {
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
+    unsafe extern "system" fn settings_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_PAINT => {
+                APP.with(|cell| {
+                    if let Some(st) = cell.borrow_mut().as_mut() {
+                        render_settings(st);
+                    }
+                });
+                return LRESULT(0);
+            }
+            WM_ACTIVATE => {
+                if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE && IsWindowVisible(hwnd).as_bool() {
+                    close_hotkey_settings(true);
+                }
+                return LRESULT(0);
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                let vk = wparam.0 as u32;
+                let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+                let alt = GetKeyState(VK_MENU.0 as i32) < 0;
+                let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                let win = (GetKeyState(VK_LWIN.0 as i32) < 0) || (GetKeyState(VK_RWIN.0 as i32) < 0);
+
+                // Ignore standalone modifier key presses while recording.
+                if matches!(vk, 0x10..=0x12 | 0xA0..=0xA5 | 0x5B | 0x5C) {
+                    return LRESULT(0);
+                }
+
+                let mut close_dlg = false;
+                APP.with(|cell| {
+                    let mut borrow = cell.borrow_mut();
+                    let Some(st) = borrow.as_mut() else { return };
+                    if let Some(slot) = st.settings_ui.recording {
+                        if !ctrl && !alt && !shift && !win && vk == VK_ESCAPE.0 as u32 {
+                            st.settings_ui.recording = None;
+                            st.settings_ui.status_msg = "已取消当前录制".to_string();
+                            st.settings_ui.status_is_err = false;
+                            render_settings(st);
+                            return;
+                        }
+                        match hotkey_from_vk(ctrl, alt, shift, win, vk) {
+                            Ok(parsed) => {
+                                match slot {
+                                    HotkeySlot::Up => st.settings_ui.draft_up = parsed.canonical.clone(),
+                                    HotkeySlot::Down => st.settings_ui.draft_down = parsed.canonical.clone(),
+                                }
+                                st.settings_ui.recording = None;
+                                st.settings_ui.status_msg = format!("已捕获 {}，点击「保存并应用」生效", parsed.display);
+                                st.settings_ui.status_is_err = false;
+                            }
+                            Err(err) => {
+                                st.settings_ui.status_msg = err;
+                                st.settings_ui.status_is_err = true;
+                            }
+                        }
+                        render_settings(st);
+                    } else if vk == VK_ESCAPE.0 as u32 {
+                        close_dlg = true;
+                    }
+                });
+                if close_dlg {
+                    close_hotkey_settings(true);
+                }
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE => {
+                APP.with(|cell| {
+                    let mut borrow = cell.borrow_mut();
+                    let Some(st) = borrow.as_mut() else { return };
+                    let (x, y) = lparam_dip(lparam, st.dpi_scale);
+                    let new_hover = if in_rect(x, y, settings_step_minus_rect()) {
+                        Some(10)
+                    } else if in_rect(x, y, settings_step_plus_rect()) {
+                        Some(11)
+                    } else if in_rect(x, y, settings_footer_btn_rect(0)) {
+                        Some(0)
+                    } else if in_rect(x, y, settings_footer_btn_rect(1)) {
+                        Some(1)
+                    } else if in_rect(x, y, settings_footer_btn_rect(2)) {
+                        Some(2)
+                    } else {
+                        None
+                    };
+                    if new_hover != st.settings_ui.hover_btn {
+                        st.settings_ui.hover_btn = new_hover;
+                        render_settings(st);
+                    }
+                });
+                return LRESULT(0);
+            }
+            WM_LBUTTONDOWN => {
+                enum PostClick {
+                    None,
+                    Close,
+                    Save,
+                }
+                let act = APP.with(|cell| {
+                    let mut borrow = cell.borrow_mut();
+                    let Some(st) = borrow.as_mut() else { return PostClick::None };
+                    let (x, y) = lparam_dip(lparam, st.dpi_scale);
+
+                    if in_rect(x, y, settings_close_rect()) || in_rect(x, y, settings_footer_btn_rect(1)) {
+                        return PostClick::Close;
+                    }
+                    if in_rect(x, y, settings_slot_rect(HotkeySlot::Up)) {
+                        st.settings_ui.recording = Some(HotkeySlot::Up);
+                        st.settings_ui.status_msg = "请按下「增加亮度」新快捷键组合...".to_string();
+                        st.settings_ui.status_is_err = false;
+                        render_settings(st);
+                        return PostClick::None;
+                    }
+                    if in_rect(x, y, settings_slot_rect(HotkeySlot::Down)) {
+                        st.settings_ui.recording = Some(HotkeySlot::Down);
+                        st.settings_ui.status_msg = "请按下「降低亮度」新快捷键组合...".to_string();
+                        st.settings_ui.status_is_err = false;
+                        render_settings(st);
+                        return PostClick::None;
+                    }
+                    if in_rect(x, y, settings_toggle_rect()) {
+                        st.settings_ui.recording = None;
+                        st.settings_ui.draft_enabled = !st.settings_ui.draft_enabled;
+                        render_settings(st);
+                        return PostClick::None;
+                    }
+                    if in_rect(x, y, settings_step_minus_rect()) {
+                        st.settings_ui.recording = None;
+                        st.settings_ui.draft_step = (st.settings_ui.draft_step - 1).max(1);
+                        render_settings(st);
+                        return PostClick::None;
+                    }
+                    if in_rect(x, y, settings_step_plus_rect()) {
+                        st.settings_ui.recording = None;
+                        st.settings_ui.draft_step = (st.settings_ui.draft_step + 1).min(25);
+                        render_settings(st);
+                        return PostClick::None;
+                    }
+                    if in_rect(x, y, settings_footer_btn_rect(0)) {
+                        st.settings_ui.recording = None;
+                        st.settings_ui.draft_up = "Ctrl+Win+Up".to_string();
+                        st.settings_ui.draft_down = "Ctrl+Win+Down".to_string();
+                        st.settings_ui.draft_enabled = true;
+                        st.settings_ui.draft_step = 5;
+                        st.settings_ui.status_msg = "已恢复默认预设，点击「保存并应用」生效".to_string();
+                        st.settings_ui.status_is_err = false;
+                        render_settings(st);
+                        return PostClick::None;
+                    }
+                    if in_rect(x, y, settings_footer_btn_rect(2)) {
+                        st.settings_ui.recording = None;
+                        return PostClick::Save;
+                    }
+                    PostClick::None
+                });
+                match act {
+                    PostClick::Close => close_hotkey_settings(true),
+                    PostClick::Save => save_hotkey_settings(),
+                    PostClick::None => {}
+                }
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
     pub fn run_tray(cfg: AppConfig) -> i32 {
         unsafe {
             let hinst = GetModuleHandleW(None).unwrap_or_default();
@@ -1322,6 +2065,7 @@ mod win_ui {
             let host_cls = w!("LumaTrayHostClass");
             let flyout_cls = w!("LumaTrayFlyoutClass");
             let hud_cls = w!("LumaTrayHudClass");
+            let settings_cls = w!("LumaTraySettingsClass");
 
             RegisterClassW(&WNDCLASSW {
                 lpfnWndProc: Some(host_wndproc),
@@ -1341,6 +2085,13 @@ mod win_ui {
                 hInstance: hinst.into(),
                 hCursor: arrow,
                 lpszClassName: hud_cls,
+                ..Default::default()
+            });
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(settings_wndproc),
+                hInstance: hinst.into(),
+                hCursor: arrow,
+                lpszClassName: settings_cls,
                 ..Default::default()
             });
 
@@ -1392,24 +2143,28 @@ mod win_ui {
             )
             .unwrap();
 
+            let settings_hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                settings_cls,
+                w!("LumaTray 快捷键设置"),
+                WS_POPUP,
+                0,
+                0,
+                376,
+                272,
+                None,
+                None,
+                hinst,
+                None,
+            )
+            .unwrap();
+
             enable_win11_glass(flyout_hwnd);
             enable_win11_glass(hud_hwnd);
+            enable_win11_glass(settings_hwnd);
             let _ = HideCaret(flyout_hwnd);
 
-            if cfg.hotkey_enabled {
-                let _ = RegisterHotKey(
-                    host_hwnd,
-                    HOTKEY_UP,
-                    MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-                    VK_UP.0 as u32,
-                );
-                let _ = RegisterHotKey(
-                    host_hwnd,
-                    HOTKEY_DOWN,
-                    MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-                    VK_DOWN.0 as u32,
-                );
-            }
+            let hotkey_reg_ok = register_hotkeys(host_hwnd, &cfg);
 
             let tray_icon = create_sun_tray_icon();
             let d2d_factory: ID2D1Factory =
@@ -1418,11 +2173,29 @@ mod win_ui {
                 DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
 
             let monitors = list_monitors(&cfg);
+            let worker = DdcWorker::spawn(
+                cfg.clone(),
+                monitors.clone(),
+                host_hwnd.0 as isize,
+                WM_DDC_SYNCED,
+            );
+            let settings_ui = HotkeySettingsState {
+                draft_up: cfg.hotkey_up.clone(),
+                draft_down: cfg.hotkey_down.clone(),
+                draft_enabled: cfg.hotkey_enabled,
+                draft_step: cfg.step_percent,
+                recording: None,
+                hover_btn: None,
+                status_msg: String::new(),
+                status_is_err: false,
+            };
             let st = SharedState {
                 cfg,
                 monitors,
+                worker: Some(worker),
                 flyout_hwnd,
                 hud_hwnd,
+                settings_hwnd,
                 host_hwnd,
                 tray_icon,
                 fmt_title: build_text_format(&dwrite_factory, 14.5, true, false, DWRITE_TEXT_ALIGNMENT_LEADING),
@@ -1433,9 +2206,14 @@ mod win_ui {
                 d2d_factory,
                 flyout_rt: None,
                 hud_rt: None,
+                settings_rt: None,
                 dragging_card: None,
                 hover_preset: None,
-                pending_apply: None,
+                last_sent_seq: 0,
+                last_hotkey_id: None,
+                last_hotkey_at: None,
+                hotkey_reg_ok,
+                settings_ui,
                 hud_text: String::new(),
                 hud_sub: String::new(),
                 hud_pct: 0,
