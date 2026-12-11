@@ -26,4 +26,4 @@ for a in sys.argv[1:]:
         continue
     args.append(a)
 
-os.execv(zig, [zig, "cc", "-target", "x86_64-windows-gnu"] + args)
+os.execv(zig, [zig, "c++", "-target", "x86_64-windows-gnu"] + args)

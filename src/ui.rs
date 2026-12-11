@@ -4,6 +4,7 @@ mod win_ui {
     use crate::quirks::AppConfig;
     use std::cell::RefCell;
     use std::ffi::c_void;
+    use std::time::{Duration, Instant};
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Direct2D::Common::{
@@ -51,7 +52,8 @@ mod win_ui {
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
         DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
-        GetMessageW, HideCaret, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW,
+        GetMessageW, HideCaret, IsWindowVisible, KillTimer, LoadCursorW, PostQuitMessage,
+        RegisterClassW,
         SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW,
         TrackPopupMenu, TranslateMessage, HICON, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDC_HAND,
         MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE,
@@ -105,6 +107,8 @@ mod win_ui {
         hud_sub: String,
         hud_pct: u32,
         dpi_scale: f32,
+        last_deactivated_at: Option<Instant>,
+        suppress_next_open: bool,
     }
 
     thread_local! {
@@ -766,6 +770,8 @@ mod win_ui {
             st.monitors = list_monitors(&st.cfg);
             st.hover_preset = None;
             st.dragging_card = None;
+            st.last_deactivated_at = None;
+            st.suppress_next_open = false;
             update_tray_tooltip(st);
 
             let dip_h = flyout_height(st.monitors.len());
@@ -800,6 +806,66 @@ mod win_ui {
             }
             render_flyout(st);
         });
+    }
+
+    fn on_tray_lbutton_down() {
+        APP.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let Some(st) = borrow.as_mut() else { return };
+            let visible = unsafe { IsWindowVisible(st.flyout_hwnd).as_bool() };
+            let just_deactivated = st
+                .last_deactivated_at
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(250));
+            if visible || just_deactivated {
+                // Capture that this click began while closing the flyout so slow
+                // mouse-button holds on the tray icon will not re-open on LBUTTONUP.
+                st.suppress_next_open = true;
+                st.last_deactivated_at = None;
+            } else {
+                st.suppress_next_open = false;
+            }
+        });
+    }
+
+    fn toggle_flyout() {
+        enum Action {
+            Show,
+            Hide(HWND),
+            Skip,
+        }
+
+        let action = APP.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let Some(st) = borrow.as_mut() else {
+                return Action::Skip;
+            };
+            let visible = unsafe { IsWindowVisible(st.flyout_hwnd).as_bool() };
+            if visible {
+                st.dragging_card = None;
+                st.hover_preset = None;
+                st.last_deactivated_at = None;
+                st.suppress_next_open = false;
+                Action::Hide(st.flyout_hwnd)
+            } else if st.suppress_next_open
+                || st
+                    .last_deactivated_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
+            {
+                st.suppress_next_open = false;
+                st.last_deactivated_at = None;
+                Action::Skip
+            } else {
+                Action::Show
+            }
+        });
+
+        match action {
+            Action::Show => show_flyout(),
+            Action::Hide(hwnd) => unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            },
+            Action::Skip => {}
+        }
     }
 
     fn show_hud(title: &str, sub: &str, pct: u32) {
@@ -973,10 +1039,11 @@ mod win_ui {
         match msg {
             WM_TRAYICON => {
                 let ev = (lparam.0 & 0xFFFF) as u32;
-                if ev == WM_LBUTTONUP || ev == WM_LBUTTONDOWN {
-                    if ev == WM_LBUTTONUP {
-                        show_flyout();
-                    }
+                if ev == WM_LBUTTONDOWN {
+                    on_tray_lbutton_down();
+                    return LRESULT(0);
+                } else if ev == WM_LBUTTONUP {
+                    toggle_flyout();
                     return LRESULT(0);
                 } else if ev == WM_RBUTTONUP {
                     show_tray_menu(hwnd);
@@ -1089,18 +1156,30 @@ mod win_ui {
             }
             WM_ACTIVATE => {
                 if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                    let was_visible = IsWindowVisible(hwnd).as_bool();
                     APP.with(|cell| {
                         if let Some(st) = cell.borrow_mut().as_mut() {
                             st.dragging_card = None;
+                            if was_visible {
+                                st.last_deactivated_at = Some(Instant::now());
+                            }
                         }
                     });
-                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    if was_visible {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
                 }
                 return LRESULT(0);
             }
             WM_KEYDOWN => {
                 if wparam.0 as u16 == VK_ESCAPE.0 {
                     let _ = ShowWindow(hwnd, SW_HIDE);
+                    APP.with(|cell| {
+                        if let Some(st) = cell.borrow_mut().as_mut() {
+                            st.last_deactivated_at = None;
+            st.suppress_next_open = false;
+                        }
+                    });
                 }
                 return LRESULT(0);
             }
@@ -1361,6 +1440,8 @@ mod win_ui {
                 hud_sub: String::new(),
                 hud_pct: 0,
                 dpi_scale: 1.0,
+                last_deactivated_at: None,
+                suppress_next_open: false,
             };
 
             let mut nid = NOTIFYICONDATAW {
