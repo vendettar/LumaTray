@@ -1,0 +1,5 @@
+[target.x86_64-pc-windows-gnullvm]
+linker = ".cargo/zig-win-cc.sh"
+
+[target.x86_64-pc-windows-gnu]
+linker = ".cargo/zig-win-cc.sh"
