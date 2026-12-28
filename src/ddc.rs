@@ -16,6 +16,7 @@ pub struct MonitorSnapshot {
 mod win_impl {
     use super::*;
     use crate::quirks::parse_edid_model;
+    use std::collections::HashSet;
     use std::ffi::c_void;
     use std::sync::{Arc, Condvar, Mutex};
     use std::thread::{self, JoinHandle};
@@ -31,9 +32,25 @@ mod win_impl {
         EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, DISPLAY_DEVICEW, HDC,
         HMONITOR, MONITORINFOEXW,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, EDD_GET_DEVICE_INTERFACE_NAME};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        PostMessageW, EDD_GET_DEVICE_INTERFACE_NAME, HWND_BROADCAST, SC_MONITORPOWER, WM_SYSCOMMAND,
+    };
 
     const VCP_LUMINANCE: u8 = 0x10;
+    const VCP_POWER_MODE: u8 = 0xD6;
+    const POWER_ON: u32 = 0x01;
+    const POWER_STANDBY: u32 = 0x04;
+
+    fn send_dpms_wake() {
+        unsafe {
+            let _ = PostMessageW(
+                HWND_BROADCAST,
+                WM_SYSCOMMAND,
+                WPARAM(SC_MONITORPOWER as usize),
+                LPARAM(-1),
+            );
+        }
+    }
 
     fn utf16_to_string(buf: &[u16]) -> String {
         let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
@@ -224,11 +241,32 @@ mod win_impl {
         updated
     }
 
+    pub fn set_power(cfg: &AppConfig, target_index: Option<usize>, on: bool) -> usize {
+        let handles = collect_handles(cfg);
+        let mode = if on { POWER_ON } else { POWER_STANDBY };
+        let mut touched = 0usize;
+        for (index, h) in handles.iter().enumerate() {
+            if target_index.is_some() && target_index != Some(index) {
+                continue;
+            }
+            if unsafe { SetVCPFeature(h.handle, VCP_POWER_MODE, mode) != 0 } {
+                touched += 1;
+            }
+        }
+        release_handles(handles);
+        if on && touched == 0 {
+            send_dpms_wake();
+        }
+        touched
+    }
+
     struct WriteTarget {
         device_id: String,
         fallback_index: usize,
         raw_val: u32,
         logical_pct: u32,
+        power_off: bool,
+        wake_on: bool,
     }
 
     struct RawMonitorSlot {
@@ -283,8 +321,12 @@ mod win_impl {
         TRUE
     }
 
-    /// Writes VCP 0x10 without issuing an extra GetVCPFeature I2C read per step.
-    fn write_targets_fast(cached: &[MonitorSnapshot], writes: &[WriteTarget]) -> Vec<MonitorSnapshot> {
+    /// Writes VCP 0x10 (and optional VCP 0xD6 standby/wake) without an extra I2C read per step.
+    fn write_targets_fast(
+        cached: &[MonitorSnapshot],
+        writes: &[WriteTarget],
+        powered_off_ids: &mut HashSet<String>,
+    ) -> Vec<MonitorSnapshot> {
         let mut raw_state = RawEnumState { items: Vec::new() };
         unsafe {
             let ptr = &mut raw_state as *mut RawEnumState as *mut c_void;
@@ -292,19 +334,50 @@ mod win_impl {
         }
 
         let mut next = cached.to_vec();
+        let mut need_dpms_wake = false;
         for w in writes {
             let slot_opt = if !w.device_id.is_empty() {
                 raw_state.items.iter().find(|s| s.device_id == w.device_id)
             } else {
                 raw_state.items.get(w.fallback_index)
             };
+            let key = if !w.device_id.is_empty() {
+                w.device_id.clone()
+            } else {
+                format!("__idx_{}", w.fallback_index)
+            };
             if let Some(slot) = slot_opt {
+                if w.wake_on {
+                    let woke = unsafe { SetVCPFeature(slot.handle, VCP_POWER_MODE, POWER_ON) != 0 };
+                    if !woke {
+                        need_dpms_wake = true;
+                    }
+                    powered_off_ids.remove(&key);
+                    thread::sleep(Duration::from_millis(80));
+                }
                 let ok = unsafe { SetVCPFeature(slot.handle, VCP_LUMINANCE, w.raw_val) != 0 };
-                if ok {
+                if ok || w.wake_on || w.power_off {
                     if let Some(m) = next.iter_mut().find(|m| m.index == w.fallback_index) {
                         m.logical_pct = w.logical_pct;
                         m.raw_val = w.raw_val;
                     }
+                }
+                if w.power_off {
+                    let _ = unsafe { SetVCPFeature(slot.handle, VCP_POWER_MODE, POWER_STANDBY) };
+                    powered_off_ids.insert(key);
+                }
+            } else if w.wake_on {
+                need_dpms_wake = true;
+                powered_off_ids.remove(&key);
+                if let Some(m) = next.iter_mut().find(|m| m.index == w.fallback_index) {
+                    m.logical_pct = w.logical_pct;
+                    m.raw_val = w.raw_val;
+                }
+            } else if w.power_off {
+                powered_off_ids.insert(key);
+                if let Some(m) = next.iter_mut().find(|m| m.index == w.fallback_index) {
+                    m.logical_pct = w.logical_pct;
+                    m.raw_val = w.raw_val;
                 }
             }
         }
@@ -313,6 +386,9 @@ mod win_impl {
             unsafe {
                 let _ = DestroyPhysicalMonitor(slot.handle);
             }
+        }
+        if need_dpms_wake {
+            send_dpms_wake();
         }
         next
     }
@@ -359,6 +435,7 @@ mod win_impl {
                 const STALE_SYNC_AGE: Duration = Duration::from_secs(10);
 
                 let mut cached = initial;
+                let mut powered_off_ids: HashSet<String> = HashSet::new();
                 let mut last_write_at: Option<Instant> = None;
                 let mut last_sync_at = Instant::now();
 
@@ -368,6 +445,10 @@ mod win_impl {
                         let mut mb = lock.lock().unwrap();
                         loop {
                             if mb.quit {
+                                if !powered_off_ids.is_empty() {
+                                    let _ = set_power(&mb.cfg, None, true);
+                                    send_dpms_wake();
+                                }
                                 return;
                             }
                             let has_work = mb.refresh_requested
@@ -398,15 +479,32 @@ mod win_impl {
                     };
 
                     let mut did_update = false;
-                    if refresh || cached.is_empty() || (delta_cmd != 0 && last_sync_at.elapsed() > STALE_SYNC_AGE) {
-                        cached = list_monitors(&cfg);
+                    let has_powered_off = !powered_off_ids.is_empty();
+                    let stale_sync = delta_cmd != 0 && last_sync_at.elapsed() > STALE_SYNC_AGE;
+                    if refresh || cached.is_empty() || (stale_sync && !has_powered_off) {
+                        let fresh = list_monitors(&cfg);
+                        if !fresh.is_empty() || !has_powered_off {
+                            cached = fresh;
+                        }
                         last_sync_at = Instant::now();
                         did_update = true;
+                    }
+
+                    if delta_cmd > 0 && cached.is_empty() && has_powered_off {
+                        let _ = set_power(&cfg, None, true);
+                        send_dpms_wake();
+                        powered_off_ids.clear();
                     }
 
                     let writes: Vec<WriteTarget> = cached
                         .iter()
                         .filter_map(|m| {
+                            let key = if !m.device_id.is_empty() {
+                                m.device_id.clone()
+                            } else {
+                                format!("__idx_{}", m.index)
+                            };
+                            let is_off = powered_off_ids.contains(&key);
                             let base_pct = match set_cmd {
                                 Some((target_idx, pct))
                                     if target_idx.is_none() || target_idx == Some(m.index) =>
@@ -419,7 +517,20 @@ mod win_impl {
                             let changed = final_pct != m.logical_pct;
                             let targeted_refresh = refresh
                                 && matches!(set_cmd, Some((ti, _)) if ti.is_none() || ti == Some(m.index));
-                            if !(changed || targeted_refresh) {
+                            let explicit_zero_cmd = match set_cmd {
+                                Some((target_idx, 0))
+                                    if target_idx.is_none() || target_idx == Some(m.index) =>
+                                {
+                                    true
+                                }
+                                _ => delta_cmd < 0 && final_pct == 0,
+                            };
+                            let power_off = cfg.power_off_at_zero
+                                && final_pct == 0
+                                && !is_off
+                                && (m.logical_pct > 0 || explicit_zero_cmd);
+                            let wake_on = final_pct > 0 && is_off;
+                            if !(changed || targeted_refresh || power_off || wake_on) {
                                 return None;
                             }
                             Some(WriteTarget {
@@ -427,12 +538,14 @@ mod win_impl {
                                 fallback_index: m.index,
                                 raw_val: m.curve.logical_to_raw(final_pct, m.reported_max),
                                 logical_pct: final_pct,
+                                power_off,
+                                wake_on,
                             })
                         })
                         .collect();
 
                     if !writes.is_empty() {
-                        cached = write_targets_fast(&cached, &writes);
+                        cached = write_targets_fast(&cached, &writes, &mut powered_off_ids);
                         let now = Instant::now();
                         last_write_at = Some(now);
                         last_sync_at = now;
@@ -539,9 +652,13 @@ mod win_impl {
         Vec::new()
     }
 
+    pub fn set_power(_cfg: &AppConfig, _target_index: Option<usize>, _on: bool) -> usize {
+        0
+    }
+
     #[allow(dead_code)]
     pub struct DdcWorker;
 }
 
 #[cfg_attr(not(windows), allow(unused_imports))]
-pub use win_impl::{list_monitors, set_brightness, step_all, DdcWorker};
+pub use win_impl::{list_monitors, set_brightness, set_power, step_all, DdcWorker};

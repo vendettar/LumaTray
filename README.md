@@ -32,6 +32,8 @@ Standard DDC tools assume `0 → 100` is monotonic, causing a sudden jump from b
   LumaTray.exe --set 60
   LumaTray.exe --set 40 --monitor 0
   LumaTray.exe --delta +5
+  LumaTray.exe --power off
+  LumaTray.exe --power on
   ```
 
 ---
@@ -46,6 +48,7 @@ Right-click the tray sun icon → **打开配置目录 (`config.json`)** to gene
   "hotkey_enabled": true,
   "hotkey_up": "Ctrl+Win+Up",
   "hotkey_down": "Ctrl+Win+Down",
+  "power_off_at_zero": true,
   "rules": [
     {
       "id_match": "DISPLAY#VEND1234#",

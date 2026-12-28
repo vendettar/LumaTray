@@ -4,7 +4,7 @@ mod ddc;
 mod quirks;
 mod ui;
 
-use crate::ddc::{list_monitors, set_brightness, step_all};
+use crate::ddc::{list_monitors, set_brightness, set_power, step_all};
 use crate::quirks::AppConfig;
 
 #[cfg(windows)]
@@ -139,9 +139,26 @@ fn run_cli(args: &[String], cfg: &AppConfig) -> i32 {
             }
             0
         }
+        "--power" => {
+            let on = match args.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
+                Some("on") | Some("1") | Some("wake") => true,
+                Some("off") | Some("0") | Some("standby") => false,
+                _ => {
+                    eprintln!("Usage: LumaTray.exe --power <on|off> [--monitor N]");
+                    return 1;
+                }
+            };
+            let target_idx = args
+                .windows(2)
+                .find(|w| w[0] == "--monitor")
+                .and_then(|w| w[1].parse::<usize>().ok());
+            let count = set_power(cfg, target_idx, on);
+            println!("POWER {} (monitors={count})", if on { "ON" } else { "STANDBY" });
+            0
+        }
         _ => {
             println!("LumaTray - Native Rust DDC/CI Brightness Controller");
-            println!("Usage: LumaTray.exe [--list | --get | --set 0..100 [--monitor N] | --delta +/-N]");
+            println!("Usage: LumaTray.exe [--list | --get | --set 0..100 [--monitor N] | --delta +/-N | --power on|off [--monitor N]]");
             0
         }
     }

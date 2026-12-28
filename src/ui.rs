@@ -6,7 +6,7 @@ mod win_ui {
     use std::ffi::c_void;
     use std::time::{Duration, Instant};
     use windows::core::{w, PCWSTR};
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Direct2D::Common::{
         D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
         D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
@@ -31,7 +31,7 @@ mod win_ui {
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
     use windows::Win32::Graphics::Gdi::{
-        CreateBitmap, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, ValidateRect, BITMAPINFO,
+        BeginPaint, CreateBitmap, CreateDIBSection, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetDC, ReleaseDC, ValidateRect, BITMAPINFO, PAINTSTRUCT,
         BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -53,16 +53,16 @@ mod win_ui {
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
         DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
-        GetMessageW, HideCaret, IsWindowVisible, KillTimer, LoadCursorW, PostQuitMessage,
-        RegisterClassW,
-        SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW,
-        TrackPopupMenu, TranslateMessage, HICON, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDC_HAND,
-        MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE,
-        SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WA_INACTIVE,
-        WM_ACTIVATE, WM_APP, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_KEYDOWN,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
-        WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_POPUP,
+        GetMessageW, GetSystemMetrics, HideCaret, IsWindowVisible, KillTimer, LoadCursorW,
+        PostQuitMessage, RegisterClassW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
+        SetWindowPos, ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage, HICON,
+        HWND_TOPMOST, ICONINFO, IDC_ARROW, IDC_HAND, LWA_ALPHA, MF_CHECKED, MF_SEPARATOR,
+        MF_STRING, MF_UNCHECKED, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
+        TPM_BOTTOMALIGN, TPM_LEFTALIGN, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_COMMAND, WM_DESTROY,
+        WM_DISPLAYCHANGE, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     const WM_TRAYICON: u32 = WM_APP + 1;
@@ -116,6 +116,8 @@ mod win_ui {
         flyout_hwnd: HWND,
         hud_hwnd: HWND,
         settings_hwnd: HWND,
+        blackout_hwnd: HWND,
+        blackout_active: bool,
         host_hwnd: HWND,
         tray_icon: HICON,
         d2d_factory: ID2D1Factory,
@@ -1397,6 +1399,35 @@ mod win_ui {
         });
     }
 
+    fn set_blackout(st: &mut SharedState, on: bool) {
+        if st.blackout_active == on {
+            return;
+        }
+        st.blackout_active = on;
+        unsafe {
+            if on {
+                let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+                let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+                let _ = ShowWindow(st.flyout_hwnd, SW_HIDE);
+                let _ = ShowWindow(st.hud_hwnd, SW_HIDE);
+                let _ = KillTimer(st.host_hwnd, TIMER_HIDE_HUD);
+                let _ = SetWindowPos(
+                    st.blackout_hwnd,
+                    HWND_TOPMOST,
+                    vx,
+                    vy,
+                    vw,
+                    vh,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            } else {
+                let _ = ShowWindow(st.blackout_hwnd, SW_HIDE);
+            }
+        }
+    }
+
     fn step_brightness(delta: i32) {
         let mut hud_payload: Option<(String, String, u32)> = None;
         APP.with(|cell| {
@@ -1409,6 +1440,15 @@ mod win_ui {
             }
             if let Some(w) = st.worker.as_ref() {
                 st.last_sent_seq = w.request_delta(delta);
+            }
+            let all_zero = !st.monitors.is_empty() && st.monitors.iter().all(|m| m.logical_pct == 0);
+            if st.cfg.power_off_at_zero && all_zero && delta < 0 {
+                set_blackout(st, true);
+                update_tray_tooltip(st);
+                return;
+            }
+            if delta > 0 && st.blackout_active {
+                set_blackout(st, false);
             }
             update_tray_tooltip(st);
             if unsafe { IsWindowVisible(st.flyout_hwnd).as_bool() } {
@@ -1633,7 +1673,7 @@ mod win_ui {
                         if IsWindowVisible(st.flyout_hwnd).as_bool() {
                             render_flyout(st);
                         }
-                        if IsWindowVisible(st.hud_hwnd).as_bool() {
+                        if !st.blackout_active && IsWindowVisible(st.hud_hwnd).as_bool() {
                             if let Some(m) = st.monitors.first() {
                                 hud_refresh = Some((
                                     format!("{}  {}%", m.display_name, m.logical_pct),
@@ -1682,6 +1722,7 @@ mod win_ui {
                             ..Default::default()
                         };
                         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                        set_blackout(&mut st, false);
                         if !st.tray_icon.is_invalid() {
                             let _ = DestroyIcon(st.tray_icon);
                         }
@@ -1765,6 +1806,14 @@ mod win_ui {
                             if let Some(w) = st.worker.as_ref() {
                                 st.last_sent_seq = w.request_set(Some(i), pct);
                             }
+                            let all_zero = !st.monitors.is_empty() && st.monitors.iter().all(|m| m.logical_pct == 0);
+                            if st.cfg.power_off_at_zero && all_zero {
+                                set_blackout(st, true);
+                                return;
+                            }
+                            if st.blackout_active {
+                                set_blackout(st, false);
+                            }
                             let _ = SetCapture(hwnd);
                             render_flyout(st);
                             return;
@@ -1781,6 +1830,12 @@ mod win_ui {
                             }
                             if let Some(w) = st.worker.as_ref() {
                                 st.last_sent_seq = w.request_set(None, *preset_pct);
+                            }
+                            if *preset_pct > 0 && st.blackout_active {
+                                set_blackout(st, false);
+                            } else if st.cfg.power_off_at_zero && *preset_pct == 0 {
+                                set_blackout(st, true);
+                                return;
                             }
                             render_flyout(st);
                             return;
@@ -1807,6 +1862,16 @@ mod win_ui {
                                 m.raw_val = m.curve.logical_to_raw(pct, m.reported_max);
                                 if let Some(w) = st.worker.as_ref() {
                                     st.last_sent_seq = w.request_set(Some(i), pct);
+                                }
+                                let all_zero = !st.monitors.is_empty() && st.monitors.iter().all(|m| m.logical_pct == 0);
+                                if st.cfg.power_off_at_zero && all_zero {
+                                    st.dragging_card = None;
+                                    let _ = ReleaseCapture();
+                                    set_blackout(st, true);
+                                    return;
+                                }
+                                if st.blackout_active {
+                                    set_blackout(st, false);
                                 }
                                 render_flyout(st);
                             }
@@ -1858,12 +1923,37 @@ mod win_ui {
                         if let Some(w) = st.worker.as_ref() {
                             st.last_sent_seq = w.request_set(Some(m_idx), next);
                         }
+                        if st.cfg.power_off_at_zero && next == 0 && step < 0 {
+                            set_blackout(st, true);
+                            return;
+                        }
+                        if next > 0 && st.blackout_active {
+                            set_blackout(st, false);
+                        }
                         render_flyout(st);
                     }
                 });
                 return LRESULT(0);
             }
             _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    unsafe extern "system" fn blackout_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_PAINT {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let brush = CreateSolidBrush(COLORREF(0));
+            let _ = FillRect(hdc, &ps.rcPaint, brush);
+            let _ = DeleteObject(brush);
+            let _ = EndPaint(hwnd, &ps);
+            return LRESULT(0);
         }
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
@@ -2066,6 +2156,7 @@ mod win_ui {
             let flyout_cls = w!("LumaTrayFlyoutClass");
             let hud_cls = w!("LumaTrayHudClass");
             let settings_cls = w!("LumaTraySettingsClass");
+            let blackout_cls = w!("LumaTrayBlackoutClass");
 
             RegisterClassW(&WNDCLASSW {
                 lpfnWndProc: Some(host_wndproc),
@@ -2092,6 +2183,12 @@ mod win_ui {
                 hInstance: hinst.into(),
                 hCursor: arrow,
                 lpszClassName: settings_cls,
+                ..Default::default()
+            });
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(blackout_wndproc),
+                hInstance: hinst.into(),
+                lpszClassName: blackout_cls,
                 ..Default::default()
             });
 
@@ -2159,6 +2256,23 @@ mod win_ui {
             )
             .unwrap();
 
+            let blackout_hwnd = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                blackout_cls,
+                w!("LumaTrayBlackout"),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                hinst,
+                None,
+            )
+            .unwrap();
+            let _ = SetLayeredWindowAttributes(blackout_hwnd, COLORREF(0), 255, LWA_ALPHA);
+
             enable_win11_glass(flyout_hwnd);
             enable_win11_glass(hud_hwnd);
             enable_win11_glass(settings_hwnd);
@@ -2196,6 +2310,8 @@ mod win_ui {
                 flyout_hwnd,
                 hud_hwnd,
                 settings_hwnd,
+                blackout_hwnd,
+                blackout_active: false,
                 host_hwnd,
                 tray_icon,
                 fmt_title: build_text_format(&dwrite_factory, 14.5, true, false, DWRITE_TEXT_ALIGNMENT_LEADING),
