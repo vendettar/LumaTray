@@ -1442,7 +1442,7 @@ mod win_ui {
                 st.last_sent_seq = w.request_delta(delta);
             }
             let all_zero = !st.monitors.is_empty() && st.monitors.iter().all(|m| m.logical_pct == 0);
-            if st.cfg.power_off_at_zero && all_zero && delta < 0 {
+            if (st.cfg.blackout_at_zero || st.cfg.power_off_at_zero) && all_zero && delta < 0 {
                 set_blackout(st, true);
                 update_tray_tooltip(st);
                 return;
@@ -1693,6 +1693,21 @@ mod win_ui {
                 APP.with(|cell| {
                     let mut borrow = cell.borrow_mut();
                     if let Some(st) = borrow.as_mut() {
+                        if st.blackout_active {
+                            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+                            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+                            let _ = SetWindowPos(
+                                st.blackout_hwnd,
+                                HWND_TOPMOST,
+                                vx,
+                                vy,
+                                vw,
+                                vh,
+                                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                            );
+                        }
                         if let Some(w) = st.worker.as_ref() {
                             st.last_sent_seq = w.request_refresh();
                         }
@@ -1807,7 +1822,7 @@ mod win_ui {
                                 st.last_sent_seq = w.request_set(Some(i), pct);
                             }
                             let all_zero = !st.monitors.is_empty() && st.monitors.iter().all(|m| m.logical_pct == 0);
-                            if st.cfg.power_off_at_zero && all_zero {
+                            if (st.cfg.blackout_at_zero || st.cfg.power_off_at_zero) && all_zero {
                                 set_blackout(st, true);
                                 return;
                             }
@@ -1833,7 +1848,7 @@ mod win_ui {
                             }
                             if *preset_pct > 0 && st.blackout_active {
                                 set_blackout(st, false);
-                            } else if st.cfg.power_off_at_zero && *preset_pct == 0 {
+                            } else if (st.cfg.blackout_at_zero || st.cfg.power_off_at_zero) && *preset_pct == 0 {
                                 set_blackout(st, true);
                                 return;
                             }
@@ -1864,7 +1879,7 @@ mod win_ui {
                                     st.last_sent_seq = w.request_set(Some(i), pct);
                                 }
                                 let all_zero = !st.monitors.is_empty() && st.monitors.iter().all(|m| m.logical_pct == 0);
-                                if st.cfg.power_off_at_zero && all_zero {
+                                if (st.cfg.blackout_at_zero || st.cfg.power_off_at_zero) && all_zero {
                                     st.dragging_card = None;
                                     let _ = ReleaseCapture();
                                     set_blackout(st, true);
@@ -1923,7 +1938,7 @@ mod win_ui {
                         if let Some(w) = st.worker.as_ref() {
                             st.last_sent_seq = w.request_set(Some(m_idx), next);
                         }
-                        if st.cfg.power_off_at_zero && next == 0 && step < 0 {
+                        if (st.cfg.blackout_at_zero || st.cfg.power_off_at_zero) && next == 0 && step < 0 {
                             set_blackout(st, true);
                             return;
                         }

@@ -48,6 +48,7 @@ Right-click the tray sun icon → **打开配置目录 (`config.json`)** to gene
   "hotkey_enabled": true,
   "hotkey_up": "Ctrl+Win+Up",
   "hotkey_down": "Ctrl+Win+Down",
+  "blackout_at_zero": true,
   "power_off_at_zero": false,
   "rules": [
     {

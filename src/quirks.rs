@@ -337,6 +337,8 @@ pub struct AppConfig {
     pub hotkey_up: String,
     #[serde(default = "default_hotkey_down")]
     pub hotkey_down: String,
+    #[serde(default = "default_true")]
+    pub blackout_at_zero: bool,
     #[serde(default)]
     pub power_off_at_zero: bool,
     #[serde(default)]
@@ -366,6 +368,7 @@ impl Default for AppConfig {
             hotkey_enabled: true,
             hotkey_up: default_hotkey_up(),
             hotkey_down: default_hotkey_down(),
+            blackout_at_zero: true,
             power_off_at_zero: false,
             rules: Vec::new(),
         }
